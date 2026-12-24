@@ -1,16 +1,25 @@
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import dify_plugin
 import yaml
-from dify_plugin.entities.model import AIModelEntity
+from dify_plugin.entities.model import AIModelEntity, ModelFeature, ModelPropertyKey
 from dify_plugin.entities.model.message import UserPromptMessage
+from dify_plugin.entities.model.text_embedding import MultiModalContent, MultiModalContentType
+from dify_plugin.errors.model import (
+    CredentialsValidateFailedError,
+    InvokeAuthorizationError,
+    InvokeBadRequestError,
+    InvokeRateLimitError,
+    InvokeServerUnavailableError,
+)
 from openai.types.chat import ChatCompletionChunk
 
 from models.llm.llm import TokenHubLargeLanguageModel
+from models.text_embedding.text_embedding import TokenHubEmbeddingModel
 from provider.tokenhub import TokenHubModelProvider
-from dify_plugin.errors.model import CredentialsValidateFailedError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -212,6 +221,301 @@ class ModelConfigurationTests(unittest.TestCase):
             ))
         self.assertEqual(results[-1].delta.finish_reason, "stop")
         self.assertEqual(results[-1].delta.usage.total_tokens, 15)
+
+
+class EmbeddingModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.schemas = [
+            AIModelEntity(**yaml.safe_load(path.read_text(encoding="utf-8")))
+            for path in sorted((ROOT / "models/text_embedding").glob("*.yaml"))
+            if path.name != "_position.yaml"
+        ]
+        cls.adapter = TokenHubEmbeddingModel(cls.schemas)
+
+    @staticmethod
+    def _mock_response(status_code=200, json_data=None, text="", reason="OK", url="https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings"):
+        response = MagicMock()
+        response.status_code = status_code
+        response.reason = reason
+        response.url = url
+        response.text = text
+        if json_data is None:
+            response.json.side_effect = ValueError("No JSON")
+        else:
+            response.json.return_value = json_data
+        return response
+
+    def test_predefined_embedding_schemas(self):
+        schema_map = {schema.model: schema for schema in self.schemas}
+        self.assertEqual(
+            set(schema_map),
+            {
+                "kinfra-text-embedding-0.6b",
+                "kinfra-text-embedding-4b",
+                "kinfra-vl-embedding-2b",
+                "kinfra-vl-embedding-8b",
+            },
+        )
+        for model in ("kinfra-vl-embedding-2b", "kinfra-vl-embedding-8b"):
+            self.assertIn(ModelFeature.VISION, schema_map[model].features or [])
+            self.assertEqual(schema_map[model].model_properties[ModelPropertyKey.MAX_CHUNKS], 1)
+        for model in ("kinfra-text-embedding-0.6b", "kinfra-text-embedding-4b"):
+            self.assertEqual(schema_map[model].model_properties[ModelPropertyKey.MAX_CHUNKS], 128)
+
+    def test_vl_embedding_invoke_routes_to_multimodal_endpoint(self):
+        credentials = {
+            "api_key": "test-key",
+            "api_base": "https://tokenhub-intl.tencentcloudmaas.com/v1",
+        }
+        responses = [
+            self._mock_response(
+                json_data={
+                    "model": "kinfra-vl-embedding-8b",
+                    "data": [{"index": 0, "embedding": [0.1, 0.2]}],
+                    "usage": {"total_tokens": 5},
+                },
+                url="https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings/multimodal",
+            ),
+            self._mock_response(
+                json_data={
+                    "model": "kinfra-vl-embedding-8b",
+                    "data": [{"index": 0, "embedding": [0.3, 0.4]}],
+                    "usage": {"total_tokens": 7},
+                },
+                url="https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings/multimodal",
+            ),
+        ]
+        with patch("models.text_embedding.text_embedding.requests.post", side_effect=responses) as mock_post:
+            result = self.adapter.invoke(
+                model="kinfra-vl-embedding-8b",
+                credentials=credentials,
+                texts=["first chunk", "second chunk"],
+                user="user-1",
+            )
+
+        self.assertEqual(result.embeddings, [[0.1, 0.2], [0.3, 0.4]])
+        self.assertEqual(result.usage.total_tokens, 12)
+        self.assertEqual(mock_post.call_count, 2)
+        for call_args, expected_text in zip(mock_post.call_args_list, ["first chunk", "second chunk"]):
+            self.assertEqual(
+                call_args.args[0],
+                "https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings/multimodal",
+            )
+            payload = json.loads(call_args.kwargs["data"])
+            self.assertEqual(
+                payload,
+                {
+                    "model": "kinfra-vl-embedding-8b",
+                    "input": [{"type": "text", "text": expected_text}],
+                    "encoding_format": "float",
+                },
+            )
+
+    def test_text_embedding_invoke_routes_to_embeddings_and_sorts_by_index(self):
+        credentials = {
+            "api_key": "test-key",
+            "api_base": "https://tokenhub-intl.tencentcloudmaas.com/v1",
+        }
+        response = self._mock_response(
+            json_data={
+                "model": "kinfra-text-embedding-4b",
+                "data": [
+                    {"index": 1, "embedding": [0.3, 0.4]},
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                ],
+                "usage": {"total_tokens": 9},
+            }
+        )
+        with patch("models.text_embedding.text_embedding.requests.post", return_value=response) as mock_post:
+            result = self.adapter.invoke(
+                model="kinfra-text-embedding-4b",
+                credentials=credentials,
+                texts=["a", "b"],
+                user="user-1",
+            )
+
+        self.assertEqual(result.embeddings, [[0.1, 0.2], [0.3, 0.4]])
+        self.assertEqual(result.usage.total_tokens, 9)
+        mock_post.assert_called_once()
+        self.assertEqual(
+            mock_post.call_args.args[0],
+            "https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings",
+        )
+        self.assertEqual(
+            json.loads(mock_post.call_args.kwargs["data"]),
+            {
+                "model": "kinfra-text-embedding-4b",
+                "input": ["a", "b"],
+                "encoding_format": "float",
+                "user": "user-1",
+            },
+        )
+
+    def test_customizable_vision_embedding_model_routes_to_multimodal(self):
+        credentials = {"api_key": "test-key", "support_vision": "true", "context_size": ""}
+        schema = self.adapter.get_customizable_model_schema("ep-vl-custom", credentials)
+        self.assertIn(ModelFeature.VISION, schema.features or [])
+        self.assertEqual(schema.model_properties[ModelPropertyKey.CONTEXT_SIZE], 32000)
+
+        response = self._mock_response(
+            json_data={
+                "model": "ep-vl-custom",
+                "data": [{"index": 0, "embedding": [0.5, 0.6]}],
+                "usage": {"total_tokens": 4},
+            },
+            url="https://tokenhub.tencentmaas.com/v1/embeddings/multimodal",
+        )
+        with patch("models.text_embedding.text_embedding.requests.post", return_value=response) as mock_post:
+            result = self.adapter.invoke(
+                model="ep-vl-custom",
+                credentials=credentials,
+                texts=["hello"],
+            )
+
+        self.assertEqual(result.embeddings, [[0.5, 0.6]])
+        self.assertEqual(
+            mock_post.call_args.args[0],
+            "https://tokenhub.tencentmaas.com/v1/embeddings/multimodal",
+        )
+
+    def test_invoke_multimodal_supports_text_and_image(self):
+        responses = [
+            self._mock_response(
+                json_data={
+                    "model": "kinfra-vl-embedding-8b",
+                    "data": [{"index": 0, "embedding": [0.1]}],
+                    "usage": {"total_tokens": 3},
+                }
+            ),
+            self._mock_response(
+                json_data={
+                    "model": "kinfra-vl-embedding-8b",
+                    "data": [{"index": 0, "embedding": [0.2]}],
+                    "usage": {"total_tokens": 8},
+                }
+            ),
+        ]
+        documents = [
+            MultiModalContent(content="cat", content_type=MultiModalContentType.TEXT),
+            MultiModalContent(content="YWJj", content_type=MultiModalContentType.IMAGE),
+        ]
+        with patch("models.text_embedding.text_embedding.requests.post", side_effect=responses) as mock_post:
+            result = self.adapter.invoke_multimodal(
+                model="kinfra-vl-embedding-8b",
+                credentials={"api_key": "test-key"},
+                documents=documents,
+                user="user-1",
+            )
+
+        self.assertEqual(result.embeddings, [[0.1], [0.2]])
+        self.assertEqual(result.usage.total_tokens, 11)
+        self.assertEqual(
+            json.loads(mock_post.call_args_list[0].kwargs["data"]),
+            {
+                "model": "kinfra-vl-embedding-8b",
+                "input": [{"type": "text", "text": "cat"}],
+                "encoding_format": "float",
+            },
+        )
+        self.assertEqual(
+            json.loads(mock_post.call_args_list[1].kwargs["data"]),
+            {
+                "model": "kinfra-vl-embedding-8b",
+                "input": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}}],
+                "encoding_format": "float",
+            },
+        )
+
+    def test_embedding_http_errors_surface_response_details(self):
+        cases = [
+            (
+                400,
+                "Bad Request",
+                {"error": {"code": "invalid_request_error", "message": "model only supports multimodal endpoint"}},
+                InvokeBadRequestError,
+                "invalid_request_error: model only supports multimodal endpoint",
+            ),
+            (
+                401,
+                "Unauthorized",
+                {"error": {"message": "invalid api key"}},
+                InvokeAuthorizationError,
+                "Incorrect model credentials provided",
+            ),
+            (
+                429,
+                "Too Many Requests",
+                {"error": {"message": "rate limit exceeded"}},
+                InvokeRateLimitError,
+                "rate limit exceeded",
+            ),
+            (
+                503,
+                "Service Unavailable",
+                {"message": "upstream overloaded"},
+                InvokeServerUnavailableError,
+                "upstream overloaded",
+            ),
+        ]
+        for status_code, reason, body, expected_error, expected_text in cases:
+            with self.subTest(status_code=status_code):
+                response = self._mock_response(
+                    status_code=status_code,
+                    reason=reason,
+                    json_data=body,
+                    url="https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings",
+                )
+                with patch("models.text_embedding.text_embedding.requests.post", return_value=response):
+                    with self.assertRaises(expected_error) as ctx:
+                        self.adapter.invoke(
+                            model="kinfra-text-embedding-4b",
+                            credentials={
+                                "api_key": "test-key",
+                                "api_base": "https://tokenhub-intl.tencentcloudmaas.com/v1",
+                            },
+                            texts=["hello"],
+                        )
+                self.assertIn(expected_text, str(ctx.exception))
+
+    def test_validate_credentials_routes_vl_and_text_models_and_surfaces_error(self):
+        vl_ok = self._mock_response(
+            json_data={"model": "kinfra-vl-embedding-8b", "data": [{"embedding": [0.1]}]},
+            url="https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings/multimodal",
+        )
+        with patch("models.text_embedding.text_embedding.requests.post", return_value=vl_ok) as mock_post:
+            self.adapter.validate_credentials(
+                "kinfra-vl-embedding-8b",
+                {"api_key": "test-key", "api_base": "https://tokenhub-intl.tencentcloudmaas.com/v1"},
+            )
+        self.assertEqual(
+            mock_post.call_args.args[0],
+            "https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings/multimodal",
+        )
+        self.assertEqual(
+            json.loads(mock_post.call_args.kwargs["data"]),
+            {
+                "model": "kinfra-vl-embedding-8b",
+                "input": [{"type": "text", "text": "ping"}],
+                "encoding_format": "float",
+            },
+        )
+        vl_ok.close.assert_called_once()
+
+        text_err = self._mock_response(
+            status_code=400,
+            reason="Bad Request",
+            json_data={"error": {"message": "unsupported model"}},
+            url="https://tokenhub-intl.tencentcloudmaas.com/v1/embeddings",
+        )
+        with patch("models.text_embedding.text_embedding.requests.post", return_value=text_err):
+            with self.assertRaises(CredentialsValidateFailedError) as ctx:
+                self.adapter.validate_credentials(
+                    "kinfra-text-embedding-4b",
+                    {"api_key": "test-key", "api_base": "https://tokenhub-intl.tencentcloudmaas.com/v1"},
+                )
+        self.assertIn("unsupported model", str(ctx.exception))
+        text_err.close.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.10] - 2026-12-24
+
+### Fixed
+- Route Kinfra multimodal embedding models (`kinfra-vl-embedding-2b`,
+  `kinfra-vl-embedding-8b`, and vision-enabled customizable models) to
+  `/embeddings/multimodal` with multimodal text payloads during text embedding
+  and credential validation.
+- Surface TokenHub HTTP error response details instead of bare status errors,
+  and declare `vision` feature support on `kinfra-vl-embedding-*` models.
+
 ## [0.0.9] - 2026-11-12
 
 ### Added

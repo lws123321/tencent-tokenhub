@@ -3,6 +3,8 @@ label:
   zh_Hans: Kinfra-VL-Embedding-8b
   en_US: Kinfra-VL-Embedding-8b
 model_type: text-embedding
+features:
+  - vision
 model_properties:
   context_size: 32000
   max_chunks: 1
